@@ -1,0 +1,12 @@
+
+ kind create cluster --config config.yaml
+
+ kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/kind/deploy.yaml\n\nkubectl wait --namespace ingress-nginx \\n  --for=condition=ready pod \\n  --selector=app.kubernetes.io/component=controller \\n  --timeout=90s\n\nkubectl apply -f app.yaml\nkubectl apply -f ingres.yaml
+
+ openssl req -x509 -nodes -days 365 -newkey rsa:2048 \\n  -keyout tls.key -out tls.crt -subj "/CN=hello.local"\n\nkubectl create secret tls hello-tls --cert=tls.crt --key=tls.key
+
+ curl -k https://hello.local\n
+
+ docker ps
+
+ echo "# k8kinddemo" >> README.md\ngit init\ngit add README.md\ngit commit -m "first commit"\ngit branch -M main\ngit remote add origin git@github.com:zach2017/k8kinddemo.git\ngit push -u origin main

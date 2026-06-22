@@ -1,0 +1,183 @@
+# =============================================================================
+# Apache NiFi 1.28.x multi-node cluster on kind  —  PLAIN HTTP, NO AUTH
+# (NiFi 2.x is HTTPS-only, so 1.x is required for unsecured clustering.)
+# =============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nifi
+---
+# ----- ZooKeeper (cluster coordination) -------------------------------------
+# Single standalone node — fine for local testing.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zookeeper
+  namespace: nifi
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: zookeeper
+  template:
+    metadata:
+      labels:
+        app: zookeeper
+    spec:
+      containers:
+      - name: zookeeper
+        image: zookeeper:3.9
+        ports:
+        - containerPort: 2181
+          name: client
+        env:
+        - name: ZOO_STANDALONE_ENABLED
+          value: "true"
+        - name: ZOO_4LW_COMMANDS_WHITELIST
+          value: "ruok, srvr, mntr"
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            memory: "512Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zookeeper
+  namespace: nifi
+spec:
+  selector:
+    app: zookeeper
+  ports:
+  - port: 2181
+    targetPort: 2181
+    name: client
+---
+# ----- NiFi headless service (stable per-pod DNS for the StatefulSet) --------
+# Gives each pod a name like:  nifi-0.nifi-headless.nifi.svc.cluster.local
+apiVersion: v1
+kind: Service
+metadata:
+  name: nifi-headless
+  namespace: nifi
+spec:
+  clusterIP: None
+  selector:
+    app: nifi
+  ports:
+  - port: 8080
+    name: http
+  - port: 11443
+    name: cluster
+---
+# ----- NiFi UI service (one entry point for the browser / ingress) ----------
+apiVersion: v1
+kind: Service
+metadata:
+  name: nifi-ui
+  namespace: nifi
+spec:
+  selector:
+    app: nifi
+  ports:
+  - port: 8080
+    targetPort: 8080
+    name: http
+---
+# ----- NiFi cluster (StatefulSet) -------------------------------------------
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nifi
+  namespace: nifi
+spec:
+  serviceName: nifi-headless
+  replicas: 3                      # set to 2 if your machine is RAM-constrained
+  podManagementPolicy: Parallel    # start all nodes together so the cluster forms faster
+  selector:
+    matchLabels:
+      app: nifi
+  template:
+    metadata:
+      labels:
+        app: nifi
+    spec:
+      terminationGracePeriodSeconds: 90
+      containers:
+      - name: nifi
+        image: apache/nifi:1.28.1
+        # Each node must advertise its OWN fully-qualified pod DNS name as both
+        # the web host and the cluster address. We build it from the pod name +
+        # headless-service name, then hand off to NiFi's normal start script.
+        command:
+        - bash
+        - -c
+        - |
+          FQDN="${POD_NAME}.nifi-headless.${POD_NAMESPACE}.svc.cluster.local"
+          export NIFI_WEB_HTTP_HOST="${FQDN}"
+          export NIFI_CLUSTER_ADDRESS="${FQDN}"
+          echo "Starting NiFi node as ${FQDN}"
+          exec /opt/nifi/scripts/start.sh
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        # --- Web (unsecured HTTP) ---
+        - name: NIFI_WEB_HTTP_PORT
+          value: "8080"
+        # Hosts allowed in the Host header (browser, ingress, port-forward).
+        - name: NIFI_WEB_PROXY_HOST
+          value: "nifi.local,localhost:8080,localhost"
+        # --- Clustering ---
+        - name: NIFI_CLUSTER_IS_NODE
+          value: "true"
+        - name: NIFI_CLUSTER_NODE_PROTOCOL_PORT
+          value: "11443"
+        - name: NIFI_ZK_CONNECT_STRING
+          value: "zookeeper:2181"
+        - name: NIFI_ELECTION_MAX_WAIT
+          value: "1 mins"
+        - name: NIFI_ELECTION_MAX_CANDIDATES
+          value: "2"
+        # Flow-encryption key — MUST be identical on every node (>= 12 chars).
+        - name: NIFI_SENSITIVE_PROPS_KEY
+          value: "changemechangeme"
+        # --- JVM heap (kept small to fit a local kind cluster) ---
+        - name: NIFI_JVM_HEAP_INIT
+          value: "512m"
+        - name: NIFI_JVM_HEAP_MAX
+          value: "1g"
+        ports:
+        - containerPort: 8080
+          name: http
+        - containerPort: 11443
+          name: cluster
+        resources:
+          requests:
+            cpu: "250m"
+            memory: "1Gi"
+          limits:
+            memory: "2Gi"
+        # NiFi takes a while to boot; give it up to ~5 min before failing.
+        startupProbe:
+          tcpSocket:
+            port: 8080
+          periodSeconds: 5
+          failureThreshold: 60
+        readinessProbe:
+          tcpSocket:
+            port: 8080
+          periodSeconds: 20
+          failureThreshold: 3
+        livenessProbe:
+          tcpSocket:
+            port: 8080
+          periodSeconds: 30
+          failureThreshold: 5

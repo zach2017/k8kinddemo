@@ -106,6 +106,59 @@ This creates 1 control-plane + 2 worker nodes. Verify:
 ```bash
 kubectl get nodes
 ```
+
+
+The ingress object itself is now fine — it exists, has an address, and the right ports. So the problem is below or above it: either nothing's reachable from the host (kind port mapping), or the route into the app is broken (endpoints). Let's isolate which in one test.
+
+**Bypass host networking and test the cluster-internal path directly:**
+
+```
+kubectl port-forward -n ingress-nginx svc/ingress-nginx-controller 8080:80
+```
+
+Leave that running, and in another terminal:
+
+```
+curl -H "Host: hello.local" http://localhost:8080
+```
+
+(The `-H` sets the Host header so you don't need `/etc/hosts` for this test, and it goes over HTTP so the TLS secret doesn't matter yet.)
+
+Two possible outcomes:
+
+- **You get the hello-app response** ("Hello, world! ... Hostname: ..."). Then everything *inside* the cluster works — app, service, ingress routing are all good. Your problem is purely host-side: either the kind port mapping or `/etc/hosts`. Go to the docker check below.
+
+- **You get a 503 / "no endpoints"**. Then the ingress has no backend. Check:
+  ```
+  kubectl get pods
+  kubectl get endpoints hello-svc
+  ```
+  Empty endpoints means the service selector isn't matching running pods.
+
+**The host-side culprit (most likely given your config.yaml):**
+
+Your `config.yaml` has no `extraPortMappings`, so host ports 80/443 are almost certainly not published to the kind node. Confirm:
+
+```
+docker ps
+```
+
+Look at the PORTS column for the control-plane container. If you do **not** see `0.0.0.0:80->80/tcp` and `0.0.0.0:443->443/tcp`, that's the wall — there is no path from your host into the cluster, no matter how healthy everything inside is.
+
+Fixing it requires recreating the cluster with the mapped config (the one I gave earlier), since port mappings can't be added to a running kind cluster:
+
+```
+kind delete cluster
+kind create cluster --config config.yaml
+```
+
+Then reinstall the nginx controller and reapply `app.yaml` + `ingres.yaml` (plus the TLS secret).
+
+If you'd rather not tear down the cluster right now, the `port-forward` above is also a perfectly good permanent-ish workaround for local testing — just use `https` and port 8443→443 once you've created the `hello-tls` secret.
+
+Run the port-forward curl and the `docker ps` check, and paste both — that'll tell us definitively whether it's the port mapping or the backend.
+
+
 ```
 NAME           STATUS   ROLES           AGE   VERSION
 minikube       Ready    control-plane   2m    v1.30.0
@@ -794,3 +847,62 @@ That's the whole stack proven end to end: external client → load-balanced acro
 
 Two things worth noting given this is kind: the full stack (3 Kafka brokers + JMX sidecars + Prometheus + Grafana) is genuinely RAM-hungry — realistically 8 GB+ on your Docker VM, and if things go `Pending` that's the cause. And the NodePort/advertised-address setup is the single most error-prone part; if external producing misbehaves, that's the first place to look.
 # k8kinddemo
+
+
+Confirmed the key facts I needed. The important one shapes this whole setup:
+
+**NiFi 2.x cannot run plain HTTP / no-auth — it's HTTPS-only with mandatory authentication.** Only the NiFi **1.x** line supports unsecured HTTP clustering, and Apache NiFi 1.28 is the last minor release of the version 1 series. So to honor your "plain HTTP, no auth" choice with clustering, I'm pinning `apache/nifi:1.28.1`. (If you'd ever want NiFi 2.x, you'd have to switch to HTTPS + login.)
+
+Let me build the manifests and validate them.Two files above: `nifi-cluster.yaml` (ZooKeeper + 3-node NiFi StatefulSet) and `nifi-ingress.yaml` (optional UI access).
+
+## Step by step
+
+**1. Deploy the cluster**
+```bash
+kubectl apply -f nifi-cluster.yaml
+```
+This creates the `nifi` namespace, ZooKeeper, two services, and a 3-node NiFi StatefulSet (`nifi-0`, `nifi-1`, `nifi-2`).
+
+**2. Watch the pods come up** (NiFi is slow — 2-4 min per node)
+```bash
+kubectl get pods -n nifi -w
+```
+Wait until all `nifi-*` pods are `1/1 Running`.
+
+**3. Confirm the cluster actually formed** (3 nodes, not 3 separate instances)
+```bash
+kubectl exec -n nifi nifi-0 -- \
+  curl -s http://localhost:8080/nifi-api/controller/cluster | \
+  grep -o '"address":"[^"]*"'
+```
+You should see all three node FQDNs listed. (Cluster election can take ~1 min after the last pod is ready.)
+
+**4. Access the UI — pick one:**
+
+*Option A — ingress (no port-forward):* only if you recreated kind with the `extraPortMappings` from before.
+```bash
+echo "127.0.0.1 nifi.local" | sudo tee -a /etc/hosts
+kubectl apply -f nifi-ingress.yaml
+```
+Then open **http://nifi.local/nifi**
+
+*Option B — port-forward (works on any cluster):*
+```bash
+kubectl port-forward -n nifi svc/nifi-ui 8080:8080
+```
+Then open **http://localhost:8080/nifi**
+
+The UI shows `3/3` in the top bar when the cluster is healthy.
+
+---
+
+**Things worth knowing:**
+
+- **Memory.** 3 NiFi nodes request 1Gi each (limit 2Gi) plus ZooKeeper. If pods get `OOMKilled` or stay `Pending`, edit `replicas: 3` → `2` in the manifest, or raise Docker Desktop's memory. A 2-node cluster is perfectly valid.
+
+- **No persistence.** I left out PVCs to keep this simple — flow data is lost if a pod restarts (the node just rejoins and re-inherits the flow from the cluster). Fine for testing; tell me if you want `volumeClaimTemplates` added for durable repos.
+
+- **`NIFI_SENSITIVE_PROPS_KEY` is shared across nodes on purpose** — change it from `changemechangeme` if you like, but it must stay identical on every node or the cluster won't share its flow.
+
+- **Plain HTTP + no auth** means anyone who can reach the UI has full control. Only acceptable because this is local/isolated.
+
